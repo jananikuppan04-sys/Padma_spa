@@ -1,0 +1,336 @@
+-- PADMA SPA — production database schema
+-- Run this entire file in the Supabase SQL Editor.
+
+create extension if not exists pgcrypto;
+create extension if not exists btree_gist;
+
+create type public.user_role as enum ('customer', 'staff', 'manager', 'owner');
+create type public.booking_status as enum (
+  'pending', 'confirmed', 'checked_in', 'in_service', 'completed', 'cancelled', 'no_show'
+);
+
+create table public.profiles (
+  id uuid primary key references auth.users(id) on delete cascade,
+  email text,
+  full_name text,
+  role public.user_role not null default 'customer',
+  created_at timestamptz not null default now()
+);
+
+create table public.services (
+  id uuid primary key default gen_random_uuid(),
+  code text not null unique,
+  name text not null,
+  category text not null,
+  description text not null default '',
+  duration_minutes integer not null check (duration_minutes between 15 and 600),
+  price numeric(10,2) not null check (price >= 0),
+  deposit_percent integer not null default 30 check (deposit_percent between 0 and 100),
+  active boolean not null default true,
+  created_at timestamptz not null default now()
+);
+
+create table public.staff (
+  id uuid primary key default gen_random_uuid(),
+  code text not null unique,
+  name text not null,
+  role_title text not null,
+  active boolean not null default true,
+  created_at timestamptz not null default now()
+);
+
+create table public.staff_services (
+  staff_id uuid not null references public.staff(id) on delete cascade,
+  service_id uuid not null references public.services(id) on delete cascade,
+  primary key (staff_id, service_id)
+);
+
+-- ISO day of week: Monday=1 ... Sunday=7.
+-- staff_id NULL means the studio-wide default schedule.
+create table public.working_hours (
+  id uuid primary key default gen_random_uuid(),
+  staff_id uuid references public.staff(id) on delete cascade,
+  iso_day smallint not null check (iso_day between 1 and 7),
+  opens_at time not null,
+  closes_at time not null,
+  is_closed boolean not null default false,
+  unique nulls not distinct (staff_id, iso_day)
+);
+
+create table public.blocked_dates (
+  id uuid primary key default gen_random_uuid(),
+  date date not null,
+  reason text not null,
+  staff_id uuid references public.staff(id) on delete cascade,
+  created_by uuid references public.profiles(id),
+  created_at timestamptz not null default now()
+);
+
+create unique index blocked_dates_unique_studio
+  on public.blocked_dates(date) where staff_id is null;
+create unique index blocked_dates_unique_staff
+  on public.blocked_dates(date, staff_id) where staff_id is not null;
+
+create table public.bookings (
+  id uuid primary key default gen_random_uuid(),
+  reference text not null unique,
+  customer_name text not null,
+  phone text not null,
+  email text,
+  service_id uuid not null references public.services(id),
+  staff_id uuid not null references public.staff(id),
+  starts_at timestamptz not null,
+  ends_at timestamptz not null,
+  total_amount numeric(10,2) not null,
+  deposit_amount numeric(10,2) not null default 0,
+  payment_status text not null default 'unpaid' check (payment_status in ('unpaid','pending','paid','refunded','failed')),
+  status public.booking_status not null default 'confirmed',
+  notes text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  check (ends_at > starts_at),
+  constraint no_overlapping_staff_bookings
+    exclude using gist (
+      staff_id with =,
+      tstzrange(starts_at, ends_at, '[)') with &&
+    ) where (status in ('pending','confirmed','checked_in','in_service'))
+);
+
+create table public.audit_logs (
+  id bigint generated always as identity primary key,
+  actor_id uuid references public.profiles(id),
+  action text not null,
+  entity_type text not null,
+  entity_id text,
+  details jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now()
+);
+
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql
+security definer set search_path = public
+as $$
+begin
+  insert into public.profiles(id, email, full_name)
+  values (new.id, new.email, coalesce(new.raw_user_meta_data->>'full_name', ''))
+  on conflict (id) do nothing;
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute function public.handle_new_user();
+
+create or replace function public.is_admin()
+returns boolean
+language sql
+stable
+security definer set search_path = public
+as $$
+  select exists (
+    select 1 from public.profiles
+    where id = auth.uid() and role in ('owner','manager')
+  );
+$$;
+
+create or replace function public.set_updated_at()
+returns trigger language plpgsql as $$
+begin
+  new.updated_at = now();
+  return new;
+end;
+$$;
+
+create trigger bookings_updated_at before update on public.bookings
+for each row execute function public.set_updated_at();
+
+-- Public booking entry point. The exclusion constraint is the final protection
+-- against two customers reserving overlapping time for the same artist.
+create or replace function public.create_booking(
+  p_customer_name text,
+  p_phone text,
+  p_email text,
+  p_service_code text,
+  p_staff_code text,
+  p_starts_at timestamptz,
+  p_notes text default ''
+)
+returns table (
+  id uuid,
+  reference text,
+  customer_name text,
+  phone text,
+  email text,
+  service_code text,
+  service_name text,
+  staff_code text,
+  staff_name text,
+  starts_at timestamptz,
+  duration_minutes integer,
+  total_amount numeric,
+  deposit_amount numeric,
+  status public.booking_status,
+  notes text,
+  created_at timestamptz
+)
+language plpgsql
+security definer set search_path = public
+as $$
+declare
+  v_service public.services%rowtype;
+  v_staff public.staff%rowtype;
+  v_booking public.bookings%rowtype;
+  v_local_date date;
+  v_local_time time;
+  v_iso_day smallint;
+  v_hours public.working_hours%rowtype;
+begin
+  if length(trim(p_customer_name)) < 2 or length(trim(p_phone)) < 8 then
+    raise exception 'Please enter a valid name and phone number.';
+  end if;
+  if p_starts_at <= now() then
+    raise exception 'Appointments must be booked in the future.';
+  end if;
+
+  select * into v_service from public.services where code = p_service_code and active;
+  if not found then raise exception 'This service is unavailable.'; end if;
+
+  select * into v_staff from public.staff where code = p_staff_code and active;
+  if not found then raise exception 'This artist is unavailable.'; end if;
+
+  if not exists (
+    select 1 from public.staff_services
+    where staff_id = v_staff.id and service_id = v_service.id
+  ) then
+    raise exception 'The selected artist does not provide this service.';
+  end if;
+
+  v_local_date := (p_starts_at at time zone 'Asia/Kolkata')::date;
+  v_local_time := (p_starts_at at time zone 'Asia/Kolkata')::time;
+  v_iso_day := extract(isodow from v_local_date);
+
+  if exists (
+    select 1 from public.blocked_dates
+    where date = v_local_date and (staff_id is null or staff_id = v_staff.id)
+  ) then
+    raise exception 'The studio or selected artist is unavailable on this date.';
+  end if;
+
+  select * into v_hours from public.working_hours
+  where iso_day = v_iso_day and (staff_id = v_staff.id or staff_id is null)
+  order by staff_id nulls last limit 1;
+
+  if not found or v_hours.is_closed or v_local_time < v_hours.opens_at
+     or (v_local_time + make_interval(mins => v_service.duration_minutes)) > v_hours.closes_at then
+    raise exception 'The selected time is outside working hours.';
+  end if;
+
+  begin
+    insert into public.bookings (
+      reference, customer_name, phone, email, service_id, staff_id,
+      starts_at, ends_at, total_amount, deposit_amount, status, notes
+    ) values (
+      'PAD-' || upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 6)),
+      trim(p_customer_name), trim(p_phone), nullif(trim(p_email), ''),
+      v_service.id, v_staff.id, p_starts_at,
+      p_starts_at + make_interval(mins => v_service.duration_minutes),
+      v_service.price, round(v_service.price * v_service.deposit_percent / 100, 2),
+      'confirmed', nullif(trim(p_notes), '')
+    ) returning * into v_booking;
+  exception when exclusion_violation then
+    raise exception 'That time was just booked. Please choose another available slot.';
+  end;
+
+  return query select
+    v_booking.id, v_booking.reference, v_booking.customer_name, v_booking.phone,
+    v_booking.email, v_service.code, v_service.name, v_staff.code, v_staff.name,
+    v_booking.starts_at, v_service.duration_minutes, v_booking.total_amount,
+    v_booking.deposit_amount, v_booking.status, v_booking.notes, v_booking.created_at;
+end;
+$$;
+
+-- Safe public availability endpoint: exposes only busy artist/time pairs,
+-- never customer names, phone numbers, notes or payment information.
+create or replace function public.get_busy_slots(p_from date, p_to date)
+returns table (staff_code text, starts_at timestamptz, ends_at timestamptz)
+language sql
+stable
+security definer set search_path = public
+as $$
+  select st.code, b.starts_at, b.ends_at
+  from public.bookings b
+  join public.staff st on st.id = b.staff_id
+  where (b.starts_at at time zone 'Asia/Kolkata')::date between p_from and p_to
+    and b.status in ('pending','confirmed','checked_in','in_service')
+  order by b.starts_at;
+$$;
+
+alter table public.profiles enable row level security;
+alter table public.services enable row level security;
+alter table public.staff enable row level security;
+alter table public.staff_services enable row level security;
+alter table public.working_hours enable row level security;
+alter table public.blocked_dates enable row level security;
+alter table public.bookings enable row level security;
+alter table public.audit_logs enable row level security;
+
+create policy "Public read active services" on public.services for select using (active or public.is_admin());
+create policy "Admins manage services" on public.services for all using (public.is_admin()) with check (public.is_admin());
+create policy "Public read active staff" on public.staff for select using (active or public.is_admin());
+create policy "Admins manage staff" on public.staff for all using (public.is_admin()) with check (public.is_admin());
+create policy "Public read staff services" on public.staff_services for select using (true);
+create policy "Admins manage staff services" on public.staff_services for all using (public.is_admin()) with check (public.is_admin());
+create policy "Public read hours" on public.working_hours for select using (true);
+create policy "Admins manage hours" on public.working_hours for all using (public.is_admin()) with check (public.is_admin());
+create policy "Public read blocked dates" on public.blocked_dates for select using (true);
+create policy "Admins manage blocked dates" on public.blocked_dates for all using (public.is_admin()) with check (public.is_admin());
+create policy "Admins read bookings" on public.bookings for select using (public.is_admin());
+create policy "Admins update bookings" on public.bookings for update using (public.is_admin()) with check (public.is_admin());
+create policy "Admins delete bookings" on public.bookings for delete using (public.is_admin());
+create policy "Users read own profile" on public.profiles for select using (auth.uid() = id or public.is_admin());
+create policy "Users update own profile" on public.profiles for update using (auth.uid() = id) with check (auth.uid() = id);
+create policy "Admins read audit logs" on public.audit_logs for select using (public.is_admin());
+create policy "Admins create audit logs" on public.audit_logs for insert with check (public.is_admin());
+
+grant execute on function public.create_booking(text,text,text,text,text,timestamptz,text) to anon, authenticated;
+grant execute on function public.get_busy_slots(date,date) to anon, authenticated;
+
+-- Seed the published Padma Spa services.
+insert into public.services(code,name,category,description,duration_minutes,price) values
+('bridal-signature','Signature Bridal Makeup','Makeup','HD bridal makeup, saree draping, hair styling and finishing touches.',150,8500),
+('bridal-trial','Bridal Makeup Trial','Makeup','Consultation and trial to finalise the wedding-day look.',90,2500),
+('party-makeup','Party Makeup','Makeup','Camera-ready event makeup tailored to the client.',75,3500),
+('hair-styling','Hair Styling','Hair','Traditional and contemporary occasion hair styling.',60,1800),
+('aari-blouse','Custom Aari Blouse Work','Aari Work','Handmade Aari embroidery consultation and design planning.',60,3000),
+('glow-facial','Signature Glow Facial','Skin','Brightening and hydrating facial care.',60,2499),
+('hair-spa','Nourishing Hair Spa','Hair','Scalp care and deep conditioning.',75,1999),
+('full-parlour','Complete Parlour Care','Parlour','Essential grooming and parlour services A to Z.',120,2999)
+on conflict (code) do update set
+  name=excluded.name, category=excluded.category, description=excluded.description,
+  duration_minutes=excluded.duration_minutes, price=excluded.price;
+
+insert into public.staff(code,name,role_title) values
+('padma-owner','Padma','Owner & Lead Artist')
+on conflict (code) do update set name=excluded.name, role_title=excluded.role_title;
+
+-- Padma is the only bookable artist in this version.
+update public.staff set active=false where code <> 'padma-owner';
+
+insert into public.staff_services(staff_id,service_id)
+select st.id, se.id from public.staff st cross join public.services se
+where st.code='padma-owner' on conflict do nothing;
+insert into public.working_hours(staff_id,iso_day,opens_at,closes_at,is_closed) values
+(null,1,'09:00','18:00',false),
+(null,2,'09:00','18:00',false),
+(null,3,'09:00','18:00',false),
+(null,4,'09:00','20:00',false),
+(null,5,'09:00','20:00',false),
+(null,6,'09:00','18:00',false),
+(null,7,'09:00','18:00',false)
+on conflict (staff_id,iso_day) do update set opens_at=excluded.opens_at, closes_at=excluded.closes_at, is_closed=excluded.is_closed;
+
+-- AFTER creating the owner's user in Authentication > Users, promote it:
+-- update public.profiles set role='owner' where email='owner@example.com';
